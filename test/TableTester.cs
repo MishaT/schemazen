@@ -1,6 +1,6 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
-using System.Data.SqlClient;
+using Microsoft.Data.SqlClient;
 using System.IO;
 using System.Text;
 using NUnit.Framework;
@@ -332,11 +332,10 @@ namespace SchemaZen.Tests {
 		}
 
 		[Test]
-		[ExpectedException(typeof(NotSupportedException))]
 		public void TestScriptNonSupportedColumn() {
 			var t = new Table("dbo", "bla");
 			t.Columns.Add(new Column("a", "madeuptype", true, null));
-			t.ScriptCreate();
+			Assert.Throws<NotSupportedException>(() => t.ScriptCreate());
 		}
 	}
 }

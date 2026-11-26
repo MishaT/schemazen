@@ -1,5 +1,5 @@
-﻿using System;
-using System.Data.SqlClient;
+using System;
+using Microsoft.Data.SqlClient;
 using NUnit.Framework;
 using SchemaZen.Library;
 
@@ -8,7 +8,7 @@ namespace SchemaZen.Tests {
 	public class TestHelper {
 		public static bool EchoSql => true;
 
-		[SetUp]
+		[OneTimeSetUp]
 		public void SetUp() {
 			var conn = GetConnString("TESTDB");
 			DBHelper.DropDb(conn);
