@@ -39,6 +39,12 @@ namespace SchemaZen.console {
 				"A comma separated list of the types that will only be scripted. Valid types: " +
 				Database.ValidTypes,
 				o => OnlyTypes = o);
+			HasOption(
+				"incremental",
+				"Only re-script objects created or changed since the last incremental run, " +
+				"and delete scripts of dropped objects. The first run scripts everything. " +
+				$"The last run time (server clock) is kept in <scriptDir>/{ScriptState.FileName}.",
+				o => Incremental = o != null);
 		}
 
 		private Logger _logger;
@@ -48,11 +54,13 @@ namespace SchemaZen.console {
 		protected string DataTablesPattern { get; set; }
 		protected string DataTablesExcludePattern { get; set; }
 		protected string TableHint { get; set; }
+		protected bool Incremental { get; set; }
 
 		public override int Run(string[] args) {
 			_logger = new Logger(Verbose);
 
-			if (!Overwrite && Directory.Exists(ScriptDir)) {
+			var canUpdateInPlace = Incremental && ScriptState.Exists(ScriptDir);
+			if (!Overwrite && !canUpdateInPlace && Directory.Exists(ScriptDir)) {
 				if (!ConsoleQuestion.AskYN(
 					$"{ScriptDir} already exists - do you want to replace it"))
 					return 1;
@@ -75,7 +83,7 @@ namespace SchemaZen.console {
 
 			try {
 				scriptCommand.Execute(namesAndSchemas, DataTablesPattern, DataTablesExcludePattern,
-					TableHint, filteredTypes);
+					TableHint, filteredTypes, Incremental);
 			} catch (Exception ex) {
 				throw new ConsoleHelpAsException(ex.Message);
 			}

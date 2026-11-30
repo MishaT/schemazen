@@ -1,5 +1,5 @@
-using System;
-using Microsoft.Data.SqlClient;
+﻿using System;
+using System.Data.SqlClient;
 using System.IO;
 using SchemaZen.Library.Models;
 

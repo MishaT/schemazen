@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
-using Microsoft.Data.SqlClient;
+using System.Data.SqlClient;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -167,7 +167,27 @@ namespace SchemaZen.Library.Models {
 
 		#region Load
 
+		/// <summary>
+		/// Objects that exist in the database but were not read because they haven't changed since
+		/// the previous incremental run (see <see cref="Load(ChangeSet)" />), with the script
+		/// directory they belong in. Only their names are known.
+		/// </summary>
+		private readonly List<(string Dir, IScriptable Obj)> _unchanged =
+			new List<(string Dir, IScriptable Obj)>();
+
 		public void Load() {
+			Load(null);
+		}
+
+		/// <param name="changes">
+		/// Null to read everything. Otherwise only the definitions of routines (procedures,
+		/// functions, views, triggers), XML schema collections and CLR assemblies changed since
+		/// <see cref="ChangeSet.Since" /> are read; for unchanged ones only the names are read,
+		/// so their existing scripts can be kept. Tables are always read in full, as foreign
+		/// keys and indexes need them. If the script of an unchanged object is missing from
+		/// <see cref="Dir" />, that kind of object is read in full so the script can be restored.
+		/// </param>
+		public void Load(ChangeSet changes) {
 			Tables.Clear();
 			TableTypes.Clear();
 			Routines.Clear();
@@ -179,6 +199,7 @@ namespace SchemaZen.Library.Models {
 			Synonyms.Clear();
 			Roles.Clear();
 			Permissions.Clear();
+			_unchanged.Clear();
 
 			using (var cn = new SqlConnection(Connection)) {
 				cn.Open();
@@ -194,9 +215,9 @@ namespace SchemaZen.Library.Models {
 					LoadConstraintsAndIndexes(cm);
 					LoadCheckConstraints(cm);
 					LoadForeignKeys(cm);
-					LoadRoutines(cm);
-					LoadXmlSchemas(cm);
-					LoadCLRAssemblies(cm);
+					LoadIncrementally(cm, changes, LoadRoutines);
+					LoadIncrementally(cm, changes, LoadXmlSchemas);
+					LoadIncrementally(cm, changes, LoadCLRAssemblies);
 					LoadUsersAndLogins(cm);
 					LoadSynonyms(cm);
 					LoadRoles(cm);
@@ -205,6 +226,151 @@ namespace SchemaZen.Library.Models {
 			}
 		}
 
+		private delegate void IncrementalLoader(SqlCommand cm,
+			List<(string Dir, IScriptable Obj)> unchanged);
+
+		/// <summary>
+		/// Runs a loader whose query takes a @since parameter (NULL = read everything) and reports
+		/// the objects it skipped. Falls back to a full read when a skipped object's script is
+		/// missing, because the script can't be written without its definition.
+		/// </summary>
+		private void LoadIncrementally(SqlCommand cm, ChangeSet changes, IncrementalLoader load) {
+			var unchanged = new List<(string Dir, IScriptable Obj)>();
+			var since = cm.Parameters.Add("@since", SqlDbType.DateTime2);
+			try {
+				since.Value = (object)changes?.Since ?? DBNull.Value;
+				load(cm, unchanged);
+				if (unchanged.Any(u => !File.Exists(ScriptFilePath(u.Dir, u.Obj)))) {
+					since.Value = DBNull.Value;
+					unchanged.Clear();
+					load(cm, unchanged);
+				}
+			} finally {
+				cm.Parameters.Remove(since);
+			}
+
+			_unchanged.AddRange(unchanged);
+		}
+
+		private static string RoutineDir(Routine.RoutineKind kind) {
+			return kind.ToString().ToLower() + "s";
+		}
+
+		/// <summary>
+		/// Reads the server's clock (and identity) to record as the start of an incremental run.
+		/// Call it before <see cref="Load()" /> so that objects changed while the run is in
+		/// progress are picked up by the next one.
+		/// </summary>
+		public ScriptState CaptureScriptState() {
+			using (var cn = new SqlConnection(Connection)) {
+				cn.Open();
+				using (var cm = cn.CreateCommand()) {
+					cm.CommandText =
+						"SELECT SYSDATETIMEOFFSET(), SYSDATETIME(), @@SERVERNAME, DB_NAME()";
+					using (var dr = cm.ExecuteReader()) {
+						dr.Read();
+						return new ScriptState {
+							LastRunUtc = dr.GetDateTimeOffset(0).ToUniversalTime(),
+							LastRunServerLocal = dr.GetDateTime(1),
+							Server = dr.IsDBNull(2) ? cn.DataSource : dr.GetString(2),
+							Database = dr.GetString(3),
+							ScriptedTypes = Dirs.OrderBy(d => d, StringComparer.OrdinalIgnoreCase)
+								.ToList()
+						};
+					}
+				}
+			}
+		}
+
+		/// <summary>
+		/// Finds the objects created or modified since a previous run, for
+		/// <see cref="Load(ChangeSet)" /> and
+		/// <see cref="ScriptToDir(string, Action{TraceLevel, string}, ChangeSet)" />.
+		/// </summary>
+		/// <remarks>
+		/// modify_date is in the server's local time. The saved UTC instant is converted to the
+		/// server's current offset, and the earlier of that and the saved local time is used. When
+		/// the offset hasn't changed the two are equal; when it has (e.g. a daylight saving switch)
+		/// taking the earlier one means objects may be re-scripted, but are never missed.
+		/// </remarks>
+		public ChangeSet LoadChangedObjects(ScriptState since) {
+			var changes = new ChangeSet();
+			using (var cn = new SqlConnection(Connection)) {
+				cn.Open();
+				using (var cm = cn.CreateCommand()) {
+					cm.CommandText = @"
+DECLARE @since datetime2 = CONVERT(datetime2,
+	SWITCHOFFSET(@lastRunUtc, DATEPART(TZOFFSET, SYSDATETIMEOFFSET())));
+IF @lastRunServerLocal < @since SET @since = @lastRunServerLocal;
+
+SELECT @since;
+
+-- tables, views, routines, synonyms, constraints, ...
+SELECT s.name AS schema_name, o.name
+FROM sys.objects o
+INNER JOIN sys.schemas s ON s.schema_id = o.schema_id
+WHERE o.modify_date >= @since
+UNION
+-- the parent of a changed child object (constraint, trigger, ...)
+SELECT s.name, p.name
+FROM sys.objects o
+INNER JOIN sys.objects p ON p.object_id = o.parent_object_id
+INNER JOIN sys.schemas s ON s.schema_id = p.schema_id
+WHERE o.modify_date >= @since
+UNION
+SELECT s.name, tt.name
+FROM sys.table_types tt
+INNER JOIN sys.objects o ON o.object_id = tt.type_table_object_id
+INNER JOIN sys.schemas s ON s.schema_id = tt.schema_id
+WHERE o.modify_date >= @since
+UNION
+SELECT s.name, x.name
+FROM sys.xml_schema_collections x
+INNER JOIN sys.schemas s ON s.schema_id = x.schema_id
+WHERE x.modify_date >= @since
+UNION
+SELECT NULL, a.name
+FROM sys.assemblies a
+WHERE a.modify_date >= @since";
+					cm.Parameters.Add("@lastRunUtc", SqlDbType.DateTimeOffset).Value =
+						since.LastRunUtc;
+					cm.Parameters.Add("@lastRunServerLocal", SqlDbType.DateTime2).Value =
+						since.LastRunServerLocal;
+					using (var dr = cm.ExecuteReader()) {
+						dr.Read();
+						changes.Since = dr.GetDateTime(0);
+						dr.NextResult();
+						while (dr.Read()) {
+							changes.Keys.Add(ChangeSet.Key(dr.IsDBNull(0) ? null : dr.GetString(0),
+								dr.GetString(1)));
+						}
+					}
+				}
+			}
+
+			return changes;
+		}
+
+		private static bool IsChanged(IScriptable o, ChangeSet changes) {
+			switch (o) {
+				case ForeignKey fk:
+					return changes.Contains(fk.Table.Owner, fk.Table.Name) ||
+						changes.Contains(fk.Table.Owner, fk.Name);
+				case Constraint c: // an index on a view
+					return c.Table == null || changes.Contains(c.Table.Owner, c.Table.Name);
+				case SqlAssembly a:
+					return changes.Contains(null, a.Name);
+				case Table t:
+					return changes.Contains(t.Owner, t.Name);
+				case Routine r:
+					return changes.Contains(r.Owner, r.Name);
+				case Synonym s:
+					return changes.Contains(s.Owner, s.Name);
+				default:
+					// user defined types, roles, users and permissions have no modify date
+					return true;
+			}
+		}
 		private void LoadSynonyms(SqlCommand cm) {
 			try {
 				// get synonyms
@@ -407,15 +573,21 @@ from #ScriptedRoles
 			}
 		}
 
-		private void LoadCLRAssemblies(SqlCommand cm) {
+		private void LoadCLRAssemblies(SqlCommand cm,
+			List<(string Dir, IScriptable Obj)> unchanged) {
 			try {
-				// get CLR assemblies
+				// get CLR assemblies (only the names of those unchanged since @since)
 				cm.CommandText =
 					@"select a.name as AssemblyName, a.permission_set_desc, af.name as FileName, af.content
 						from sys.assemblies a
-						inner join sys.assembly_files af on a.assembly_id = af.assembly_id 
+						inner join sys.assembly_files af on a.assembly_id = af.assembly_id
 						where a.is_user_defined = 1
-						order by a.name, af.file_id";
+							and (@since is null or a.modify_date >= @since)
+						order by a.name, af.file_id;
+					select a.name as AssemblyName
+						from sys.assemblies a
+						where a.is_user_defined = 1
+							and @since is not null and a.modify_date < @since";
 				SqlAssembly a = null;
 				using (var dr = cm.ExecuteReader()) {
 					while (dr.Read()) {
@@ -429,22 +601,38 @@ from #ScriptedRoles
 						if (!Assemblies.Contains(a))
 							Assemblies.Add(a);
 					}
+
+					dr.NextResult();
+					while (dr.Read()) {
+						unchanged.Add(("assemblies",
+							new SqlAssembly(null, (string)dr["AssemblyName"])));
+					}
 				}
 			} catch (SqlException) {
 				// SQL server version doesn't support CLR assemblies, nothing to do here
 			}
 		}
 
-		private void LoadXmlSchemas(SqlCommand cm) {
+		private void LoadXmlSchemas(SqlCommand cm, List<(string Dir, IScriptable Obj)> unchanged) {
 			try {
-				// get xml schemas
+				// get xml schemas (only the names of those unchanged since @since)
 				cm.CommandText = @"
-						select s.name as DBSchemaName, x.name as XMLSchemaCollectionName, xml_schema_namespace(s.name, x.name) as definition
+						select s.name as DBSchemaName, x.name as XMLSchemaCollectionName,
+							case when @since is null or x.modify_date >= @since then 1 else 0 end as changed,
+							case when @since is null or x.modify_date >= @since
+								then xml_schema_namespace(s.name, x.name) end as definition
 						from sys.xml_schema_collections x
 						inner join sys.schemas s on s.schema_id = x.schema_id
 						where s.name != 'sys'";
 				using (var dr = cm.ExecuteReader()) {
 					while (dr.Read()) {
+						if ((int)dr["changed"] == 0) {
+							unchanged.Add((RoutineDir(Routine.RoutineKind.XmlSchemaCollection),
+								new Routine((string)dr["DBSchemaName"],
+									(string)dr["XMLSchemaCollectionName"], this)));
+							continue;
+						}
+
 						var r = new Routine((string)dr["DBSchemaName"],
 							(string)dr["XMLSchemaCollectionName"], this) {
 							Text =
@@ -461,14 +649,15 @@ from #ScriptedRoles
 			}
 		}
 
-		private void LoadRoutines(SqlCommand cm) {
-			//get routines
+		private void LoadRoutines(SqlCommand cm, List<(string Dir, IScriptable Obj)> unchanged) {
+			//get routines (only the names of those unchanged since @since)
 			cm.CommandText = @"
 				SELECT s.name                   AS schemaName
 					  ,o.name                   AS routineName
 					  ,o.type_desc
+					  ,CASE WHEN @since IS NULL OR o.modify_date >= @since THEN 1 ELSE 0 END AS changed
 					  --,m.definition
-					  ,REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(m.definition
+					  ,CASE WHEN @since IS NULL OR o.modify_date >= @since THEN REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(m.definition
 							  ,'create procedure', 'CREATE OR ALTER PROCEDURE') 
 							  ,'create  procedure', 'CREATE OR ALTER PROCEDURE') 
 							  ,'create   procedure', 'CREATE OR ALTER PROCEDURE') 
@@ -482,7 +671,7 @@ from #ScriptedRoles
 							  ,'create view', 'CREATE OR ALTER VIEW')
 							  ,'create  view', 'CREATE OR ALTER VIEW')
 							  ,'create   view', 'CREATE OR ALTER VIEW')
-							  AS definition
+							  END AS definition
 					  ,m.uses_ansi_nulls
 					  ,m.uses_quoted_identifier
 					  ,ISNULL(s2.name, s3.name) AS tableSchema
@@ -501,10 +690,13 @@ from #ScriptedRoles
 			using (var dr = cm.ExecuteReader()) {
 				while (dr.Read()) {
 					var r = new Routine((string)dr["schemaName"], (string)dr["routineName"], this);
-					r.Text = dr["definition"] is DBNull ? string.Empty : (string)dr["definition"];
-					r.AnsiNull = (bool)dr["uses_ansi_nulls"];
-					r.QuotedId = (bool)dr["uses_quoted_identifier"];
-					Routines.Add(r);
+					var changed = (int)dr["changed"] == 1;
+					if (changed) {
+						r.Text = dr["definition"] is DBNull ? string.Empty : (string)dr["definition"];
+						r.AnsiNull = (bool)dr["uses_ansi_nulls"];
+						r.QuotedId = (bool)dr["uses_quoted_identifier"];
+						Routines.Add(r);
+					}
 
 					switch ((string)dr["type_desc"]) {
 						case "SQL_STORED_PROCEDURE":
@@ -525,6 +717,8 @@ from #ScriptedRoles
 							r.RoutineType = Routine.RoutineKind.View;
 							break;
 					}
+
+					if (!changed) unchanged.Add((RoutineDir(r.RoutineType), r));
 				}
 			}
 		}
@@ -1314,13 +1508,30 @@ where name = @dbname
 		}
 
 		public void ScriptToDir(string tableHint = null, Action<TraceLevel, string> log = null) {
+			ScriptToDir(tableHint, log, null);
+		}
+
+		/// <param name="changes">
+		/// Null to script everything. Otherwise the same <see cref="ChangeSet" /> that was passed
+		/// to <see cref="Load(ChangeSet)" />: only the files of changed objects (and files that
+		/// are missing) are rewritten, the files of unchanged objects are kept, and the files of
+		/// objects that no longer exist are deleted.
+		/// </param>
+		public void ScriptToDir(string tableHint, Action<TraceLevel, string> log,
+			ChangeSet changes) {
 			if (log == null) log = (tl, s) => { };
+			var incremental = changes != null;
+			if (!incremental && _unchanged.Any()) {
+				throw new InvalidOperationException(
+					"The database was loaded incrementally, so it can only be scripted incrementally.");
+			}
 
 			if (Directory.Exists(Dir)) {
-				// delete the existing script files
+				// delete the existing script files (data is always exported in full)
 				log(TraceLevel.Verbose, "Deleting existing files...");
 
-				var files = Dirs.Select(dir => Path.Combine(Dir, dir))
+				var dirs = incremental ? Dirs.Where(d => d == "data") : Dirs;
+				var files = dirs.Select(dir => Path.Combine(Dir, dir))
 					.Where(Directory.Exists).SelectMany(Directory.GetFiles);
 				foreach (var f in files) {
 					File.Delete(f);
@@ -1331,26 +1542,89 @@ where name = @dbname
 				Directory.CreateDirectory(Dir);
 			}
 
-			WritePropsScript(log);
-			WriteSchemaScript(log);
-			WriteScriptDir("tables", Tables.ToArray(), log);
-			WriteScriptDir("table_types", TableTypes.ToArray(), log);
-			WriteScriptDir("user_defined_types", UserDefinedTypes.ToArray(), log);
-			WriteScriptDir("foreign_keys",
-				ForeignKeys.OrderBy(x => x, ForeignKeyComparer.Instance).ToArray(), log);
-			foreach (var routineType in Routines.GroupBy(x => x.RoutineType)) {
-				var dir = routineType.Key.ToString().ToLower() + "s";
-				WriteScriptDir(dir, routineType.ToArray(), log);
+			var groups = ScriptDirGroups().ToList();
+			HashSet<string> filesToWrite = null;
+			if (incremental) {
+				filesToWrite = PrepareIncrementalScript(groups, changes, log);
 			}
 
-			WriteScriptDir("views", ViewIndexes.ToArray(), log);
-			WriteScriptDir("assemblies", Assemblies.ToArray(), log);
-			WriteScriptDir("roles", Roles.ToArray(), log);
-			WriteScriptDir("users", Users.ToArray(), log);
-			WriteScriptDir("synonyms", Synonyms.ToArray(), log);
-			WriteScriptDir("permissions", Permissions.ToArray(), log);
+			WritePropsScript(log);
+			WriteSchemaScript(log);
+			foreach (var (name, objects) in groups) {
+				WriteScriptDir(name, objects, log, filesToWrite);
+			}
 
 			ExportData(tableHint, log);
+		}
+
+		private IEnumerable<(string Name, ICollection<IScriptable> Objects)> ScriptDirGroups() {
+			(string, ICollection<IScriptable>) Group(string name, IEnumerable<IScriptable> o) {
+				return (name, o.ToArray());
+			}
+
+			yield return Group("tables", Tables);
+			yield return Group("table_types", TableTypes);
+			yield return Group("user_defined_types", UserDefinedTypes);
+			yield return Group("foreign_keys",
+				ForeignKeys.OrderBy(x => x, ForeignKeyComparer.Instance));
+			foreach (var routineType in Routines.GroupBy(x => x.RoutineType)) {
+				yield return Group(routineType.Key.ToString().ToLower() + "s", routineType);
+			}
+
+			yield return Group("views", ViewIndexes);
+			yield return Group("assemblies", Assemblies);
+			yield return Group("roles", Roles);
+			yield return Group("users", Users);
+			yield return Group("synonyms", Synonyms);
+			yield return Group("permissions", Permissions);
+		}
+
+		/// <summary>
+		/// Deletes the script files of objects that no longer exist and of objects that changed,
+		/// and returns the files that must be (re)written.
+		/// </summary>
+		private HashSet<string> PrepareIncrementalScript(
+			IEnumerable<(string Name, ICollection<IScriptable> Objects)> groups,
+			ChangeSet changes, Action<TraceLevel, string> log) {
+			var scripts = groups.Where(g => Dirs.Contains(g.Name))
+				.SelectMany(g => g.Objects.Select(o => (
+					Path: ScriptFilePath(g.Name, o),
+					Changed: IsChanged(o, changes))))
+				.ToList();
+			// objects that weren't read because they haven't changed keep their existing scripts
+			var expected = new HashSet<string>(
+				scripts.Select(s => s.Path)
+					.Concat(_unchanged.Select(u => ScriptFilePath(u.Dir, u.Obj))),
+				StringComparer.OrdinalIgnoreCase);
+			// a file is rewritten in full when any object in it changed (one file can hold
+			// several objects, e.g. all foreign keys of a table)
+			var toWrite = new HashSet<string>(
+				scripts.Where(s => s.Changed || !File.Exists(s.Path)).Select(s => s.Path),
+				StringComparer.OrdinalIgnoreCase);
+
+			var stale = Dirs.Where(d => d != "data")
+				.Select(d => Path.Combine(Dir, d))
+				.Where(Directory.Exists)
+				.SelectMany(Directory.GetFiles)
+				.Select(Path.GetFullPath)
+				.Where(f => !expected.Contains(f))
+				.ToList();
+			foreach (var f in stale) {
+				log(TraceLevel.Verbose, $"Deleting {f} (object no longer exists)");
+				File.Delete(f);
+			}
+
+			foreach (var f in toWrite.Where(File.Exists)) {
+				File.Delete(f);
+			}
+
+			log(TraceLevel.Info,
+				$"Incremental run: rewriting {toWrite.Count} script file(s), deleting {stale.Count}.");
+			return toWrite;
+		}
+
+		private string ScriptFilePath(string dirName, object o) {
+			return Path.GetFullPath(Path.Combine(Dir, dirName, MakeFileName(o) + ".sql"));
 		}
 
 		private void WritePropsScript(Action<TraceLevel, string> log) {
@@ -1377,7 +1651,11 @@ where name = @dbname
 		}
 
 		private void WriteScriptDir(string name, ICollection<IScriptable> objects,
-			Action<TraceLevel, string> log) {
+			Action<TraceLevel, string> log, ISet<string> onlyFiles = null) {
+			if (onlyFiles != null) {
+				objects = objects.Where(o => onlyFiles.Contains(ScriptFilePath(name, o))).ToList();
+			}
+
 			if (!objects.Any()) return;
 			if (!Dirs.Contains(name)) return;
 			var dir = Path.Combine(Dir, name);
@@ -1386,7 +1664,7 @@ where name = @dbname
 			foreach (var o in objects) {
 				log(TraceLevel.Verbose,
 					$"Scripting {name} {++index} of {objects.Count}...{(index < objects.Count ? "\r" : string.Empty)}");
-				var filePath = Path.Combine(dir, MakeFileName(o) + ".sql");
+				var filePath = ScriptFilePath(name, o);
 				var script = o.ScriptCreate() + "\r\nGO\r\n";
 				File.AppendAllText(filePath, script);
 			}

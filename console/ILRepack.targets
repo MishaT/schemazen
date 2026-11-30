@@ -1,0 +1,29 @@
+<Project>
+  <!-- Release builds merge SchemaZen.exe, SchemaZen.Library.dll, ManyConsole.dll and
+       Mono.Options.dll into a single, standalone dist\SchemaZen.exe at the repo root (this
+       replaces the old ILMerge post-build step). The SQL client is part of .NET Framework, so
+       nothing else is needed. The SchemaZen.exe in bin\ still needs the DLLs next to it. -->
+  <Target Name="MergeStandaloneExe" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <StandaloneExe>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\dist\SchemaZen.exe'))</StandaloneExe>
+    </PropertyGroup>
+    <ItemGroup>
+      <MergeAssemblies Include="$(TargetPath)" />
+      <MergeAssemblies Include="$(TargetDir)SchemaZen.Library.dll" />
+      <MergeAssemblies Include="$(TargetDir)ManyConsole.dll" />
+      <MergeAssemblies Include="$(TargetDir)ManyConsoleModeCommand.dll" />
+      <MergeAssemblies Include="$(TargetDir)Mono.Options.dll" />
+    </ItemGroup>
+    <MakeDir Directories="$([System.IO.Path]::GetDirectoryName('$(StandaloneExe)'))" />
+    <ILRepack
+        InputAssemblies="@(MergeAssemblies)"
+        OutputFile="$(StandaloneExe)"
+        TargetKind="SameAsPrimaryAssembly"
+        LibraryPath="$(TargetDir)"
+        DebugInfo="false"
+        Parallel="true" />
+    <!-- ILRepack copies the .config along; it only names the runtime, which isn't needed -->
+    <Delete Files="$(StandaloneExe).config" />
+    <Message Importance="high" Text="Standalone exe: $(StandaloneExe)" />
+  </Target>
+</Project>

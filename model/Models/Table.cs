@@ -1,10 +1,11 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Data;
-using Microsoft.Data.SqlClient;
+using System.Data.SqlClient;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.Remoting.Metadata.W3cXsd2001;
 using System.Text;
 
 namespace SchemaZen.Library.Models {
@@ -191,7 +192,7 @@ end
 								if (dr[c.Name] is DBNull)
 									data.Write(_nullValue);
 								else if (dr[c.Name] is byte[])
-									data.Write(Convert.ToHexString((byte[])dr[c.Name]));
+									data.Write(new SoapHexBinary((byte[])dr[c.Name]).ToString());
 								else if (dr[c.Name] is DateTime) {
 									data.Write(
 										((DateTime)dr[c.Name])
@@ -329,7 +330,7 @@ end
 				case "binary":
 				case "varbinary":
 				case "image":
-					return Convert.FromHexString(val);
+					return SoapHexBinary.Parse(val).Value;
 				default:
 					return val;
 			}
